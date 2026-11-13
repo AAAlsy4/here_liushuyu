@@ -20,8 +20,8 @@ use crate::{
                     VectorOpIotaM, VectorOpMadc, VectorOpMerge, VectorOpMsbc, VectorOpMsbfM,
                     VectorOpMsifM, VectorOpMsofM, VectorOpNsra, VectorOpNsrl,
                     VectorOpRGatherEI16VV, VectorOpRGatherVI, VectorOpRGatherVV, VectorOpRGatherVX,
-                    VectorOpSlide1Down, VectorOpSlide1Up, VectorOpSlideDown, VectorOpSlideUp,
-                    VectorOpWideningIntegerVV, VectorOpWideningIntegerVVV,
+                    VectorOpRedSum, VectorOpSlide1Down, VectorOpSlide1Up, VectorOpSlideDown,
+                    VectorOpSlideUp, VectorOpWideningIntegerVV, VectorOpWideningIntegerVVV,
                     VectorOpWideningIntegerVX, VectorOpWideningIntegerVXV,
                     VectorOpWideningIntegerWV, VectorOpWideningIntegerWX,
                 },
@@ -501,6 +501,27 @@ where
         {
             cpu.vector
                 .exec_integer_vv::<OpIVV>(vs1, vs2, vd, !vm, vstart)
+        } else {
+            unreachable!()
+        }
+    })
+}
+
+pub(super) fn vec_integer_reduce_sum(info: RVInstrInfo, cpu: &mut RVCPU) -> Result<(), Exception> {
+    normal_vector_exec(cpu, |cpu, vstart| {
+        if let RVInstrInfo::V {
+            rs1: vs1,
+            rs2: vs2,
+            rd: vd,
+            vm,
+            ..
+        } = info
+        {
+            if !vm {
+                return Err(Exception::IllegalInstruction);
+            }
+            cpu.vector
+                .exec_integer_reduce_sum::<VectorOpRedSum>(vs1, vs2, vd, vstart)
         } else {
             unreachable!()
         }
@@ -1536,6 +1557,34 @@ mod test {
                     .vector_status(Vlmul::M1, Vsew::E32, false, false)
                     .reg_vec(1, 1, &u32_vec_to_bytes(&vs1))
                     .reg_vec(1, 2, &u32_vec_to_bytes(&vs2))
+                    .pc(0x2000)
+            },
+            |checker| checker.reg_vec(3, &expected).pc(0x2004),
+        );
+    }
+
+    #[test]
+    fn vector_reduce_sum_test_cpu() {
+        let vs1 = [7_u32, 0, 0, 0];
+        let vs2 = [1_u32, 2, 3, 4];
+        let old_vd = [0xaaaa_0001_u32, 0xaaaa_0002, 0xaaaa_0003, 0xaaaa_0004];
+        let expected = [17_u32, old_vd[1], old_vd[2], old_vd[3]];
+
+        run_test_exec(
+            RiscvInstr::VREDSUM_VS,
+            RVInstrInfo::V {
+                rs1: 1,
+                rs2: 2,
+                rd: 3,
+                vm: true,
+                func6: 0,
+            },
+            |builder| {
+                builder
+                    .vector_status(Vlmul::M1, Vsew::E32, false, false)
+                    .reg_vec(1, 1, &u32_vec_to_bytes(&vs1))
+                    .reg_vec(1, 2, &u32_vec_to_bytes(&vs2))
+                    .reg_vec(1, 3, &u32_vec_to_bytes(&old_vd))
                     .pc(0x2000)
             },
             |checker| checker.reg_vec(3, &expected).pc(0x2004),

@@ -85,6 +85,55 @@ impl Vector {
     }
 
     #[inline]
+    pub(in crate::isa::riscv) fn exec_integer_reduce_sum<Op>(
+        &mut self,
+        vs1: u8,
+        vs2: u8,
+        vd: u8,
+        vstart: usize,
+    ) -> Result<(), Exception>
+    where
+        Op: VectorOpIntegerReduce,
+    {
+        if vstart != 0 {
+            return Err(Exception::IllegalInstruction);
+        }
+
+        let (vlmul, vsew) = (self.config.vlmul, self.config.vsew);
+        let (sew, lmul) = (vsew.into_byte_width(), vlmul.get_lmul());
+        let vs1_data = self.vector_regfile.get_ref(lmul, 1, vs1)?.to_vec();
+        let vs2_data = self.vector_regfile.get_ref(lmul, 1, vs2)?.to_vec();
+        let vl = self.config.vl as usize;
+        let mut vd_ref = VGFRefMut::new(self.vector_regfile.get_mut(lmul, vd, 1)?, sew, lmul, 1);
+
+        match sew {
+            1 => {
+                let vs1 = VGFRef::new(&vs1_data, sew, lmul, 1).as_slice::<u8>();
+                let vs2 = VGFRef::new(&vs2_data, sew, lmul, 1).as_slice::<u8>();
+                vd_ref.set(0, Op::exec_reduce(vs2, vs1[0], vl));
+            }
+            2 => {
+                let vs1 = VGFRef::new(&vs1_data, sew, lmul, 1).as_slice::<u16>();
+                let vs2 = VGFRef::new(&vs2_data, sew, lmul, 1).as_slice::<u16>();
+                vd_ref.set(0, Op::exec_reduce(vs2, vs1[0], vl));
+            }
+            4 => {
+                let vs1 = VGFRef::new(&vs1_data, sew, lmul, 1).as_slice::<u32>();
+                let vs2 = VGFRef::new(&vs2_data, sew, lmul, 1).as_slice::<u32>();
+                vd_ref.set(0, Op::exec_reduce(vs2, vs1[0], vl));
+            }
+            8 => {
+                let vs1 = VGFRef::new(&vs1_data, sew, lmul, 1).as_slice::<u64>();
+                let vs2 = VGFRef::new(&vs2_data, sew, lmul, 1).as_slice::<u64>();
+                vd_ref.set(0, Op::exec_reduce(vs2, vs1[0], vl));
+            }
+            _ => unreachable!(),
+        }
+
+        Ok(())
+    }
+
+    #[inline]
     pub(in crate::isa::riscv) fn exec_integer_gather_vv<OpIVV>(
         &mut self,
         vs1: u8,

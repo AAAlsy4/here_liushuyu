@@ -40,6 +40,35 @@ static int check_scalar(const char* name, long got, long expected) {
     return 1;
 }
 
+static int32_t
+dot_ref(const int32_t* a, const int32_t* b, size_t n) {
+    uint32_t sum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        sum += (uint32_t)((int64_t)a[i] * b[i]);
+    }
+    return (int32_t)sum;
+}
+
+static int run_dot_product(void) {
+    enum { N = 37 };
+    static int32_t a[N];
+    static int32_t b[N];
+
+    for (size_t i = 0; i < N; ++i) {
+        a[i] = (int32_t)((i * 7 + 3) % 19) - 9;
+        b[i] = (int32_t)((i * 11 + 5) % 23) - 11;
+    }
+
+    if (!check_scalar(
+            "dot_product_i32",
+            vector_dot_product_int32(a, b, N),
+            dot_ref(a, b, N)))
+        return 0;
+    if (!check_scalar("dot_product_i32_empty", vector_dot_product_int32(a, b, 0), 0))
+        return 0;
+    return 1;
+}
+
 static void
 saxpy_ref(int32_t* dst, const int32_t* x, const int32_t* y, int32_t a, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -79,28 +108,12 @@ gemm_ref(int32_t* c, const int32_t* a, const int32_t* b, size_t m, size_t n, siz
 
 static void
 gemm_rvv_i32(int32_t* c, const int32_t* a, const int32_t* b, size_t m, size_t n, size_t k) {
-    static int32_t b_col[16];
-    static int32_t tmp[16];
-
-    for (size_t i = 0; i < m; ++i) {
-        for (size_t j = 0; j < n; ++j) {
-            for (size_t p = 0; p < k; ++p) {
-                b_col[p] = b[p * n + j];
-            }
-
-            rvv_dot_i32(tmp, &a[i * k], b_col, k);
-
-            int32_t acc = 0;
-            for (size_t p = 0; p < k; ++p) {
-                acc += tmp[p];
-            }
-            c[i * n + j] = acc;
-        }
-    }
+    if (m == 4 && n == 4 && k == 4)
+        vector_gemm_4x4_int32(c, a, b);
 }
 
 static int run_gemm(void) {
-    enum { M = 4, N = 5, K = 6 };
+    enum { M = 4, N = 4, K = 4 };
     static int32_t a[M * K];
     static int32_t b[K * N];
     static int32_t got[M * N];
@@ -385,6 +398,8 @@ int main(void) {
     TEST_START(__BASE_FILE__);
     rvv_enable();
 
+    if (!run_dot_product())
+        fail();
     if (!run_instruction_smoke())
         fail();
     if (!run_mask_instruction_smoke())

@@ -514,6 +514,7 @@ pub(in crate::isa::riscv) fn get_exec_func(
         RiscvInstr::VMAXU_VV => vec_integer_op_vv::<VectorOpMaxu>,
         RiscvInstr::VMIN_VV => vec_integer_op_vv::<VectorOpMin>,
         RiscvInstr::VMINU_VV => vec_integer_op_vv::<VectorOpMinu>,
+        RiscvInstr::VREDSUM_VS => vec_integer_reduce_sum, // Integer Reduction Instructions
 
         //  Single-Width Integer Multiply-Add Instructions
         RiscvInstr::VMACC_VV => vec_integer_op_vvv::<VectorOpMacc>, // vd[i] = (vs1[i] * vs2[i]) + vd[i]

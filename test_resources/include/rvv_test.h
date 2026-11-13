@@ -260,6 +260,64 @@ rvv_saxpy_i32(int32_t* dst, const int32_t* x, const int32_t* y, int32_t a, size_
     }
 }
 
+// Integer dot product with a vector multiply and a vector reduction.
+// The caller must enable the vector unit before invoking this helper.
+static inline int32_t
+vector_dot_product_int32(const int32_t* a, const int32_t* b, size_t n) {
+    uint32_t sum = 0;
+
+    if (n == 0)
+        return 0;
+
+    while (n) {
+        size_t vl;
+        int32_t chunk_sum;
+        asm volatile(
+            "vsetvli %0, %2, e32, m1, ta, ma\n\t"
+            "vle32.v v8, (%3)\n\t"
+            "vle32.v v16, (%4)\n\t"
+            "vmul.vv v8, v8, v16\n\t"
+            "vmv.v.i v24, 0\n\t"
+            "vredsum.vs v24, v8, v24\n\t"
+            "vmv.x.s %1, v24"
+            : "=&r"(vl), "=&r"(chunk_sum)
+            : "r"(n), "r"(a), "r"(b)
+            : "memory");
+        sum += (uint32_t)chunk_sum;
+        a += vl;
+        b += vl;
+        n -= vl;
+    }
+
+    return (int32_t)sum;
+}
+
+// C = A * B for row-major 4x4 int32 matrices.
+// Each B row is multiplied by one scalar from A and accumulated in a C row.
+static inline void
+vector_gemm_4x4_int32(int32_t* c, const int32_t* a, const int32_t* b) {
+    size_t vl;
+    asm volatile("vsetvli %0, %1, e32, m1, ta, ma" : "=r"(vl) : "r"((size_t)4));
+    if (vl != 4)
+        return;
+
+    for (size_t i = 0; i < 4; ++i) {
+        asm volatile("vmv.v.i v24, 0" ::: "memory");
+        for (size_t k = 0; k < 4; ++k) {
+            int32_t scalar = a[i * 4 + k];
+            const int32_t* b_row = b + k * 4;
+            asm volatile(
+                "vle32.v v8, (%0)\n\t"
+                "vmul.vx v8, v8, %1\n\t"
+                "vadd.vv v24, v24, v8"
+                :
+                : "r"(b_row), "r"(scalar)
+                : "memory");
+        }
+        asm volatile("vse32.v v24, (%0)" : : "r"(c + i * 4) : "memory");
+    }
+}
+
 static inline void
 rvv_dot_i32(int32_t* tmp, const int32_t* a, const int32_t* b, size_t n) {
     while (n) {

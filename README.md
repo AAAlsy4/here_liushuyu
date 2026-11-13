@@ -93,6 +93,16 @@ make -C ./test_resources bin/virtio_rng_test.elf
 cargo run -- ./test_resources/bin/virtio_rng_test.elf --device=virtio-rng --loglevel=error
 ```
 
+### ch6
+
+### ch7
+
+```sh
+make -C ./test_resources bin/vector_kernels.elf bin/matrix_mul.elf
+cargo run --release -- ./test_resources/bin/vector_kernels.elf --isa=RV64GCV
+cargo run --release -- ./test_resources/bin/matrix_mul.elf --isa=RV64GCV
+```
+
 ### Useful Command-Line Options
 
 - `<PATH>`: RISC-V ELF executable or raw binary image to run

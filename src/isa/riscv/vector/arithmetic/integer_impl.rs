@@ -434,6 +434,10 @@ pub(in crate::isa::riscv) trait VectorOpIntegerVV {
     }
 }
 
+pub(in crate::isa::riscv) trait VectorOpIntegerReduce {
+    fn exec_reduce<T: UnsignedInteger>(values: &[T], seed: T, vl: usize) -> T;
+}
+
 // OPIVV mask-register logical operations. Mask bits are packed into one vector
 // register, so these operations treat the register as bit storage rather than
 // using the current SEW/LMUL data grouping.
@@ -2226,6 +2230,7 @@ pub(in crate::isa::riscv) struct VectorOpMul;
 pub(in crate::isa::riscv) struct VectorOpMulh;
 pub(in crate::isa::riscv) struct VectorOpMulhu;
 pub(in crate::isa::riscv) struct VectorOpMulhsu;
+pub(in crate::isa::riscv) struct VectorOpRedSum;
 pub(in crate::isa::riscv) struct VectorOpMacc;
 pub(in crate::isa::riscv) struct VectorOpNmsac;
 pub(in crate::isa::riscv) struct VectorOpMadd;
@@ -2289,6 +2294,14 @@ impl_vector_op_integer_vv_binary!(VectorOpMul, ExecMulLow);
 impl_vector_op_integer_vv_binary!(VectorOpMulh, ExecMulHighSigned);
 impl_vector_op_integer_vv_binary!(VectorOpMulhu, ExecMulHighUnsigned);
 impl_vector_op_integer_vv_binary!(VectorOpMulhsu, ExecMulHighSignedUnsigned);
+impl VectorOpIntegerReduce for VectorOpRedSum {
+    fn exec_reduce<T: UnsignedInteger>(values: &[T], seed: T, vl: usize) -> T {
+        values
+            .iter()
+            .take(vl)
+            .fold(seed, |sum, value| sum.wrapping_add(value))
+    }
+}
 impl_vector_op_integer_vv_binary!(VectorOpDiv, ExecDivSigned);
 impl_vector_op_integer_vv_binary!(VectorOpDivu, ExecDivUnsigned);
 impl_vector_op_integer_vv_binary!(VectorOpRem, ExecRemSigned);

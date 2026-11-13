@@ -81,14 +81,17 @@ fn is_vector_arith(encoding: &str) -> bool {
 }
 
 fn vector_ignore_instr(name: &str, encoding: &str) -> bool {
-    let re_float_ignore = Regex::new("v.*red.*").unwrap();
+    let re_float_ignore = Regex::new(r"^vf(?:w)?red").unwrap();
+    let re_integer_reduce = Regex::new(r"^v(?:w)?red").unwrap();
     let is_float_func3 = match get_funct3(encoding) {
         0b001 | 0b101 => true,
         _ => false,
     }; // floating-point instructions
     let is_float = (is_vector_arith(encoding) && is_float_func3) || re_float_ignore.is_match(name);
+    // Integer reductions other than vredsum.vs do not have execution paths yet.
+    let is_unsupported_reduction = name != "vredsum_vs" && re_integer_reduce.is_match(name);
 
-    is_float
+    is_float || is_unsupported_reduction
 }
 
 fn get_instr_type(fields: Vec<&str>, name: &str, _ext: &str, encoding: &str) -> &'static str {
