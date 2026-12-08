@@ -95,6 +95,10 @@ impl Vector {
     where
         Op: VectorOpIntegerReduce,
     {
+        /*
+         * 当前只实现 vstart=0 的完整规约；部分启动元素不在本实验范围内。
+         * 实现返回 IllegalInstruction，而不是静默执行成另一种语义。
+         */
         if vstart != 0 {
             return Err(Exception::IllegalInstruction);
         }
@@ -106,6 +110,13 @@ impl Vector {
         let vl = self.config.vl as usize;
         let mut vd_ref = VGFRefMut::new(self.vector_regfile.get_mut(lmul, vd, 1)?, sew, lmul, 1);
 
+        /*
+         * 先复制源寄存器再取得可变目标引用，避免同一寄存器作 vs1/vs2/vd 时
+         * 触发 Rust 借用冲突。按运行期 SEW 分派到具体整数宽度，再执行
+         * vd[0] = reduce(vs2[0..vl-1], seed=vs1[0])。
+         *
+         * 本实现只写目标元素 0，vd 的其他元素保持原值，因此这里只 set(0)。
+         */
         match sew {
             1 => {
                 let vs1 = VGFRef::new(&vs1_data, sew, lmul, 1).as_slice::<u8>();

@@ -508,6 +508,12 @@ where
 }
 
 pub(super) fn vec_integer_reduce_sum(info: RVInstrInfo, cpu: &mut RVCPU) -> Result<(), Exception> {
+    /*
+     * vredsum.vs 的向量形式参数由 RVInstrInfo::V 给出：
+     *   vs2 = 被规约的源向量，vs1[0] = 初始种子，vd[0] = 结果。
+     * 当前实现要求 vm=1（不使用 mask）；随后 normal_vector_exec 负责统一处理
+     * vstart、Minstret 和 PC 前进。
+     */
     normal_vector_exec(cpu, |cpu, vstart| {
         if let RVInstrInfo::V {
             rs1: vs1,

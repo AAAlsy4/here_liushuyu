@@ -435,6 +435,7 @@ pub(in crate::isa::riscv) trait VectorOpIntegerVV {
 }
 
 pub(in crate::isa::riscv) trait VectorOpIntegerReduce {
+    /* seed 明确传入 vs1[0]，使空向量或 vl 边界下也遵循“先加种子”的定义。 */
     fn exec_reduce<T: UnsignedInteger>(values: &[T], seed: T, vl: usize) -> T;
 }
 
@@ -2296,6 +2297,10 @@ impl_vector_op_integer_vv_binary!(VectorOpMulhu, ExecMulHighUnsigned);
 impl_vector_op_integer_vv_binary!(VectorOpMulhsu, ExecMulHighSignedUnsigned);
 impl VectorOpIntegerReduce for VectorOpRedSum {
     fn exec_reduce<T: UnsignedInteger>(values: &[T], seed: T, vl: usize) -> T {
+        /*
+         * vredsum 的加法按 SEW 回绕。这里用无符号整数上的 wrapping_add，
+         * 对二进制补码有符号数和无符号数得到相同的位模式结果。
+         */
         values
             .iter()
             .take(vl)

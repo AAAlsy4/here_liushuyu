@@ -318,6 +318,11 @@ mod native {
             irq: PeriphIrqId,
             config: DeviceConfig,
         ) -> Self {
+            /*
+             * 两种 VirtIO 设备在这一层统一成 trait object，再交给 VirtIOMMIO
+             * transport。具体设备只关心协议行为，MMIO 寄存器布局和 PLIC 中断
+             * 注册由公共层复用。
+             */
             let virtio_device: Box<UnsafeCell<dyn VirtIODeviceTrait>> = match config.dev_type {
                 VirtIODeviceEnum::VirtIOBlock => {
                     let ram_base = unsafe { &mut self.ram_ref.as_mut_unchecked()[0] as *mut u8 };
@@ -336,6 +341,7 @@ mod native {
                     ))
                 }
                 VirtIODeviceEnum::VirtIORng => {
+                    /* RNG 没有后端镜像文件，只需要 guest RAM 基址和异步 worker。 */
                     let ram_base = unsafe { &mut self.ram_ref.as_mut_unchecked()[0] as *mut u8 };
                     Box::new(UnsafeCell::new(
                         VirtIORngDeviceBuilder::new(ram_base)
@@ -347,6 +353,7 @@ mod native {
                 }
             };
             let virtio_mmio_device = VirtIOMMIO::new(virtio_device);
+            /* add_plic_device 同时完成 MMIO 地址映射和中断号接线。 */
             self.add_plic_device(Box::new(virtio_mmio_device), base, size, irq)
         }
     }

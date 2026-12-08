@@ -20,16 +20,32 @@ use crate::{
     task_spawner::{DeviceTask, TaskSpawner},
 };
 
+/*
+ * ch5：VirtIO-RNG 的宿主侧设备模型。
+ *
+ * 一次请求跨越两个执行上下文：
+ *   guest/MMIO 线程：解析 avail ring 和 descriptor 链，取得 guest 物理地址；
+ *   device worker 线程：向这些地址写随机字节，发布 used ring 并置位 ISR。
+ *
+ * 队列只保存 descriptor 的物理地址，RngRamBuffer 才是异步 worker 真正要写
+ * 的 guest RAM 区间。完成通知必须遵循“数据 -> used ring -> ISR -> PLIC”的
+ * 发布顺序，否则 guest 可能在随机数据可见之前就观察到中断。
+ */
+
 const VIRTIO_RNG_TASK_CAPACITY: usize = VIRTQUEUE_MAX_SIZE as usize;
 
 #[derive(Clone, Copy)]
-/// A guest-writable segment retained for the asynchronous entropy worker.
+/// 一个从 writable descriptor 解析出的 guest RAM 区间。
+///
+/// guest 物理地址在分页后可能不连续，所以 descriptor 链会拆成多个 buffer；
+/// worker 对所有区间依次填充，而不是假设它们是一块连续内存。
 struct RngRamBuffer {
     addr: usize,
     len: usize,
 }
 
 struct VirtIORngRequest {
+    /* used_len 是整条 descriptor 链成功写入的字节总数。 */
     buffers: Vec<RngRamBuffer>,
     used_len: u32,
     completion: VirtQueueCompletion,
@@ -38,11 +54,11 @@ struct VirtIORngRequest {
 
 enum VirtIORngAsyncTask {
     Fill(VirtIORngRequest),
-    /// Acknowledge after all requests submitted before this marker have completed.
+    /// 复位屏障：worker 是 FIFO，标记之前的 Fill 都完成后才回送 ack。
     DrainBarrier(std::sync::mpsc::SyncSender<()>),
 }
 
-/// Fills guest-owned entropy buffers on the device task thread.
+/// 在独立设备线程中填充 guest 缓冲区，避免主机 CSPRNG 阻塞模拟器 CPU 线程。
 pub(super) struct VirtIORngAsyncWorker {
     receiver: mpsc::Receiver<VirtIORngAsyncTask>,
 }
@@ -50,6 +66,7 @@ pub(super) struct VirtIORngAsyncWorker {
 impl DeviceTask for VirtIORngAsyncWorker {
     async fn run(mut self, mut cancel: watch::Receiver<bool>) {
         loop {
+            /* select! 同时等待任务和取消信号，保证设备关闭时 worker 可退出。 */
             let task = tokio::select! {
                 _ = cancel.changed() => return,
                 task = self.receiver.recv() => match task {
@@ -72,25 +89,36 @@ impl VirtIORngAsyncWorker {
     }
 
     fn run_task(&mut self, task: VirtIORngAsyncTask) {
-        // Synchronize guest writes published before QueueNotify with this worker.
+        /*
+         * QueueNotify 之前 guest 会写 avail ring/descriptor。Acquire fence
+         * 与设备侧的发布顺序配对，确保 worker 看到的是已经完成初始化的队列数据。
+         */
         std::sync::atomic::fence(Ordering::Acquire);
 
         match task {
             VirtIORngAsyncTask::Fill(request) => {
+                /* 只写 descriptor 标记为 DEVICE_WRITE 的区间，绝不改 guest 只读内存。 */
                 for buffer in &request.buffers {
                     let data =
                         unsafe { slice::from_raw_parts_mut(buffer.addr as *mut u8, buffer.len) };
                     rand::rng().fill_bytes(data);
                 }
 
-                // The used index is published with Release ordering. The ISR is
-                // then published with Release as well so the guest cannot
-                // observe an interrupt before the random bytes and used entry.
+                /*
+                 * 三段顺序不可交换：
+                 *   1. 上面的 fill_bytes 已写好 guest RAM；
+                 *   2. complete() 用 Release 发布 used index；
+                 *   3. ISR 再用 Release 置位，guest 读中断状态时使用 Acquire。
+                 * 这样 guest 看到 VRING 中断时，数据与完成表项都已经可见。
+                 */
                 request.completion.complete(request.used_len);
                 request.isr.fetch_or(1, Ordering::Release);
             }
             VirtIORngAsyncTask::DrainBarrier(ack) => {
-                // This single-threaded worker has completed every earlier request.
+                /*
+                 * worker 串行执行 mpsc 中的任务，因此执行到 barrier 时，此前
+                 * 所有 Fill 必然已经结束，可以安全拆除队列。
+                 */
                 let _ = ack.send(());
             }
         }
@@ -154,8 +182,11 @@ impl VirtIODeviceTrait for VirtIORngDevice {
     fn reset(&mut self) {
         info!("reset virtio rng device.");
 
-        // Reset must not leave a task that can still write guest RAM after the
-        // queue has been torn down. The FIFO barrier drains all earlier work.
+        /*
+         * 复位不能只清字段：已经排队的 worker 仍持有 guest 地址，如果马上
+         * reset queue，旧任务可能继续写已经失效或重建中的 RAM。这里发送同步
+         * barrier，并阻塞等待它执行完，确保所有旧请求先于复位完成。
+         */
         let (drain_tx, drain_rx) = std::sync::mpsc::sync_channel(0);
         if self
             .sender
@@ -185,6 +216,10 @@ impl VirtIODeviceTrait for VirtIORngDevice {
 
     fn set_feature(&mut self, feature: VirtIOFeatureSet) {
         info!("set virtio rng feature.");
+        /*
+         * VERSION_1 是设备强制的现代 VirtIO 特性；guest 也不能请求宿主未
+         * 声明支持的位。协商失败时清除 FEATURES_OK，让驱动按规范感知失败。
+         */
         if feature & virtio_reserved_feature::VERSION_1 == 0
             || self.host_feature & feature != feature
         {
@@ -215,6 +250,11 @@ impl VirtIODeviceTrait for VirtIORngDevice {
     }
 
     fn manage_one_request(&mut self) -> bool {
+        /*
+         * 先预留队列容量再摘取请求，避免“已经从 avail ring 消费，却因为
+         * worker 队列已满而无法提交”。try_reserve 失败时返回 false，
+         * permit 生命周期结束时未使用容量会自动归还。
+         */
         let Ok(permit) = self.sender.try_reserve() else {
             return false;
         };
@@ -223,6 +263,10 @@ impl VirtIODeviceTrait for VirtIORngDevice {
         let mut used_len = 0u32;
         let mut length_overflow = false;
         let ram_base_raw = self.ram_base_raw;
+        /*
+         * take_one_request 会沿 descriptor 的 next 链遍历，并为每个 descriptor
+         * 调用回调。只有 VIRTQ_DESC_F_WRITE 表示设备可以写；读请求在这里被拒绝。
+         */
         let Some(completion) = self.queue.take_one_request(|desc: &VirtQueueDesc, _idx| {
             if !desc.is_device_writable() {
                 error!("virtio-rng request contains a read-only descriptor");
@@ -234,6 +278,7 @@ impl VirtIODeviceTrait for VirtIORngDevice {
                 return;
             };
             used_len = new_len;
+            /* descriptor 中保存 guest 物理地址，这里换算成宿主可直接写的指针。 */
             buffers.push(RngRamBuffer {
                 addr: desc.get_request_package::<u8>(ram_base_raw) as usize,
                 len: desc.len as usize,
@@ -258,6 +303,10 @@ impl VirtIODeviceTrait for VirtIORngDevice {
     }
 
     fn notify(&mut self, _idx: u32) {
+        /*
+         * QueueNotify 表示 avail ring 中出现新 head。循环处理直到队列暂时为空
+         * 或 worker 队列已满，把“通知一次”扩展成“排空当前可提交请求”。
+         */
         while self.manage_one_request() {}
     }
 
@@ -283,6 +332,10 @@ pub struct VirtIORngDeviceBuilder {
 
 impl VirtIORngDeviceBuilder {
     pub fn new(ram_base_raw: *mut u8) -> Self {
+        /*
+         * 有界 channel 同时限制异步任务数量；容量取 virtqueue 最大尺寸，
+         * 保证正常情况下 driver 通知的请求不会因为内部队列容量不足而丢失。
+         */
         let (sender, receiver) = mpsc::channel(VIRTIO_RNG_TASK_CAPACITY);
         Self {
             device: VirtIORngDevice::new(ram_base_raw, sender),
@@ -292,6 +345,7 @@ impl VirtIORngDeviceBuilder {
 
     pub fn get_and_spawner_task(self, task_spawner: &mut TaskSpawner) -> VirtIORngDevice {
         let Self { device, receiver } = self;
+        /* 设备对象归板级 MMIO 使用，worker 归 TaskSpawner 管理，两者通过 channel 通信。 */
         task_spawner.register(VirtIORngAsyncWorker::new(receiver));
         device
     }

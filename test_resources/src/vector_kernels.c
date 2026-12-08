@@ -42,6 +42,11 @@ static int check_scalar(const char* name, long got, long expected) {
 
 static int32_t
 dot_ref(const int32_t* a, const int32_t* b, size_t n) {
+    /*
+     * 标量 Golden Model：每个乘法先扩成 int64_t，再截断为 uint32_t 累加。
+     * 这样故意复现 RVV 32 位乘法和累加的回绕语义，而不是依赖宿主 C 的有符号
+     * 溢出行为。
+     */
     uint32_t sum = 0;
     for (size_t i = 0; i < n; ++i) {
         sum += (uint32_t)((int64_t)a[i] * b[i]);
@@ -59,6 +64,10 @@ static int run_dot_product(void) {
         b[i] = (int32_t)((i * 11 + 5) % 23) - 11;
     }
 
+    /*
+     * N=37 通常大于一次 vsetvli 能处理的元素数，能覆盖多分块累加；
+     * n=0 则检查函数是否在配置向量寄存器之前直接返回 0。
+     */
     if (!check_scalar(
             "dot_product_i32",
             vector_dot_product_int32(a, b, N),
@@ -95,6 +104,7 @@ static int run_saxpy(void) {
 
 static void
 gemm_ref(int32_t* c, const int32_t* a, const int32_t* b, size_t m, size_t n, size_t k) {
+    /* 通用三重循环作为 RVV 4x4 行向量版本的逐元素参考结果。 */
     for (size_t i = 0; i < m; ++i) {
         for (size_t j = 0; j < n; ++j) {
             int32_t acc = 0;
@@ -108,6 +118,7 @@ gemm_ref(int32_t* c, const int32_t* a, const int32_t* b, size_t m, size_t n, siz
 
 static void
 gemm_rvv_i32(int32_t* c, const int32_t* a, const int32_t* b, size_t m, size_t n, size_t k) {
+    /* 本实验的 RVV GEMM 专门优化 4x4 形状，其他尺寸不在此入口处理。 */
     if (m == 4 && n == 4 && k == 4)
         vector_gemm_4x4_int32(c, a, b);
 }
@@ -127,6 +138,7 @@ static int run_gemm(void) {
     }
 
     gemm_ref(expected, a, b, M, N, K);
+    /* 先算标量参考，再用 RVV 结果逐元素比较，避免只看 checksum 漏掉元素错位。 */
     gemm_rvv_i32(got, a, b, M, N, K);
     return check_i32("gemm_i32", got, expected, ARRAY_LEN(got));
 }

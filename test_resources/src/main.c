@@ -28,12 +28,20 @@ int main() {
     TEST_START(__BASE_FILE__);
     display_section_info();
 
+    /*
+     * 手工构造两个 32 位操作数，按字节从低到高分别为：
+     *   a = [0x01, 0xFF, 0x14, 0x0A]
+     *   b = [0x08, 0x0A, 0x10, 0x05]
+     * 期望结果见系统结构文档中的表；这组数据同时覆盖通道不相等、
+     * 低字节无符号减法下溢和普通逐通道运算。
+     */
     uint32_t a = 0x0A14FF01;
     uint32_t b = 0x05100A08;
     uint32_t add_res = padd8(a, b);
     uint32_t sub_res = psub8(a, b);
     uint32_t min_res = pminu8(a, b);
     uint32_t max_res = pmaxu8(a, b);
+    /* 四个函数都通过 .insn 发出 custom-0 指令，由模拟器执行后返回 a0。 */
     printf("Custom packed-u8 finished!\n");
     printf("PADD8:  %x\n", add_res);
     printf("PSUB8:  %x\n", sub_res);

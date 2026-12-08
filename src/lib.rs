@@ -50,6 +50,11 @@ impl FromStr for DeviceConfig {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        /*
+         * virtio-block 必须提供镜像路径，而 virtio-rng 没有持久化后端，
+         * 因此允许只写 "virtio-rng"。split_once 只切第一个冒号，避免路径中
+         * 自带冒号时被错误拆分。
+         */
         let (dev_type_name, path) = match s.split_once(':') {
             Some((dev_type, path)) => (dev_type, Some(path)),
             None => (s, None),

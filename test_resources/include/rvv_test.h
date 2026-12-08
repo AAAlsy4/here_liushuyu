@@ -3,9 +3,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/*
+ * ch7：RVV 整数算子与指令测试辅助函数。
+ *
+ * 所有内嵌汇编都显式指定 SEW/LMUL、负载/存储和运算指令，方便区分“C 层
+ * 算法是否正确”和“模拟器是否实现了对应 RVV 指令”。点积与 4x4 GEMM 是本
+ * 次汇报的核心；其余 wrapper 用于扩充指令覆盖。
+ */
+
 static inline void rvv_enable(void) {
     uintptr_t mstatus;
     asm volatile("csrr %0, mstatus" : "=r"(mstatus));
+    /*
+     * mstatus.VS 位于 bit10:9。写 11 表示 vector 状态为 Dirty，既声明本程序
+     * 使用向量寄存器，也要求上下文切换时保存/恢复向量状态。HERE 的裸机测试
+     * 在执行任何向量指令前先调用本函数。
+     */
     mstatus |= (uintptr_t)0x3 << 9;
     asm volatile("csrw mstatus, %0" : : "r"(mstatus) : "memory");
 }
@@ -24,6 +37,10 @@ static inline size_t rvv_vsetvl_e16m1(size_t avl) {
 
 static inline size_t rvv_vsetvl_e32m1(size_t avl) {
     size_t vl;
+    /*
+     * vsetvli 同时配置向量类型并返回实际处理的元素数 vl：
+     *   e32 = 32 位元素，m1 = 一个向量寄存器组，tu/mu = tail/mask undisturbed。
+     */
     asm volatile("vsetvli %0, %1, e32, m1, tu, mu" : "=r"(vl) : "r"(avl));
     return vl;
 }
@@ -260,8 +277,17 @@ rvv_saxpy_i32(int32_t* dst, const int32_t* x, const int32_t* y, int32_t a, size_
     }
 }
 
-// Integer dot product with a vector multiply and a vector reduction.
-// The caller must enable the vector unit before invoking this helper.
+/*
+ * INT32 点积：按硬件 VL 分块处理任意长度 n。
+ *
+ * 每个分块执行下面这条数据通路：
+ *   vle32.v A, vle32.v B -> vmul.vv -> vredsum.vs -> vmv.x.s
+ *
+ * v24 同时作为规约种子和目标。先清零 v24，再执行
+ *   vredsum.vs v24, v8, v24
+ * 即 v24[0] = v24[0] + sum(v8[0..vl-1])。
+ * 各分块结果按 uint32_t 回绕累加，最终与标量参考实现的补码结果一致。
+ */
 static inline int32_t
 vector_dot_product_int32(const int32_t* a, const int32_t* b, size_t n) {
     uint32_t sum = 0;
@@ -272,6 +298,11 @@ vector_dot_product_int32(const int32_t* a, const int32_t* b, size_t n) {
     while (n) {
         size_t vl;
         int32_t chunk_sum;
+        /*
+         * ta/ma 表示 tail/mask agnostic，适合这种“只消费当前 vl 个元素”的
+         * 临时向量。输出约束使用 =&r，防止编译器把 vl 和 chunk_sum 分配到
+         * 会在汇编内部被覆盖的输入寄存器。
+         */
         asm volatile(
             "vsetvli %0, %2, e32, m1, ta, ma\n\t"
             "vle32.v v8, (%3)\n\t"
@@ -292,8 +323,13 @@ vector_dot_product_int32(const int32_t* a, const int32_t* b, size_t n) {
     return (int32_t)sum;
 }
 
-// C = A * B for row-major 4x4 int32 matrices.
-// Each B row is multiplied by one scalar from A and accumulated in a C row.
+/*
+ * 行主序 4x4 INT32 矩阵乘法 C = A * B。
+ *
+ * 标量公式是 C[i][j] += A[i][k] * B[k][j]。这里固定 k，把 B 的第 k 行整体
+ * 装入 v8，用 vmul.vx 让该行每个元素乘以同一个 A[i][k]，再通过 vadd.vv
+ * 累加到 v24。因此内层 j 的 4 次标量运算被压成一组向量运算。
+ */
 static inline void
 vector_gemm_4x4_int32(int32_t* c, const int32_t* a, const int32_t* b) {
     size_t vl;
@@ -302,18 +338,21 @@ vector_gemm_4x4_int32(int32_t* c, const int32_t* a, const int32_t* b) {
         return;
 
     for (size_t i = 0; i < 4; ++i) {
+        /* v24 保存 C 当前行的 4 个累加器，每换一行都重新清零。 */
         asm volatile("vmv.v.i v24, 0" ::: "memory");
         for (size_t k = 0; k < 4; ++k) {
             int32_t scalar = a[i * 4 + k];
             const int32_t* b_row = b + k * 4;
             asm volatile(
                 "vle32.v v8, (%0)\n\t"
+                /* v8[i] = B[k][i] * A[i][k]，随后与当前 C 行向量累加。 */
                 "vmul.vx v8, v8, %1\n\t"
                 "vadd.vv v24, v24, v8"
                 :
                 : "r"(b_row), "r"(scalar)
                 : "memory");
         }
+        /* k 循环结束后，整行 C 的 4 个元素已同时算好，一次向量存储写回。 */
         asm volatile("vse32.v v24, (%0)" : : "r"(c + i * 4) : "memory");
     }
 }

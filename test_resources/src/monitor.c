@@ -4,9 +4,16 @@
 #include <stdint.h>
 
 /*
- * A small M-mode monitor.  The task frames intentionally use TrapContext:
- * trap.S can restore either the interrupted frame or a different task frame,
- * while mret performs the actual M -> U transition.
+ * ch4：运行在 M-mode 的小型 monitor。
+ *
+ * 总体链路：
+ *   1. 每个任务都保存一份 TrapContext（32 个通用寄存器 + mstatus + mepc）；
+ *   2. U-mode 任务执行 ecall 后进入 trap.S，monitor 根据 a7 处理系统调用；
+ *   3. CLINT 定时器中断到来时保存当前上下文，再选择另一个任务；
+ *   4. __traps_return 可以直接加载目标任务上下文，mret 完成 M -> U 切换。
+ *
+ * 因此“trap 返回”和“任务切换”复用同一套寄存器恢复路径。任务栈是每个
+ * Task 内的 4 KiB 数组，trap 栈则是 trap_handler.c 中的独立 M-mode 栈。
  */
 
 #define MAX_TASKS 5
@@ -36,6 +43,7 @@ enum task_state {
 };
 
 typedef struct {
+    /* context.x[2] 指向本任务私有栈顶；切换任务本质上就是切换整个上下文。 */
     TrapContext context;
     uint8_t stack[USER_STACK_SIZE] __attribute__((aligned(16)));
     task_entry_t entry;
@@ -57,6 +65,7 @@ static volatile uint64_t* const mtime = (volatile uint64_t*)CLINT_MTIME;
 static volatile uint64_t* const mtimecmp = (volatile uint64_t*)CLINT_MTIMECMP;
 
 static void copy_context(TrapContext* dst, const TrapContext* src) {
+    /* mstatus 保存 MPP/MPIE，mepc 保存恢复后要执行的 PC，二者必须随任务保存。 */
     for (unsigned i = 0; i < 32; ++i) {
         dst->x[i] = src->x[i];
     }
@@ -65,6 +74,12 @@ static void copy_context(TrapContext* dst, const TrapContext* src) {
 }
 
 static long monitor_syscall(long nr, long a0, long a1) {
+    /*
+     * 固定系统调用 ABI：
+     *   a7 = 系统调用号，a0/a1 = 参数，a0 = 返回值。
+     * 把 C 局部变量绑定到指定寄存器后执行 ecall；"+r"(x10) 让编译器知道
+     * a0 会被 trap 处理程序改写，"memory" 防止内存访问被跨 ecall 重排。
+     */
     register long x10 __asm__("a0") = a0;
     register long x11 __asm__("a1") = a1;
     register long x17 __asm__("a7") = nr;
@@ -109,6 +124,10 @@ static void burn(uint64_t count) {
 static void task_child(void);
 
 static void task_round_robin(void) {
+    /*
+     * U0 持续输出并做计算，主要用来观察定时器抢占：即使任务不主动 yield，
+     * monitor 仍会在时间片耗尽后切走它。
+     */
     user_puts("[U0] round-robin task started\n");
     for (unsigned i = 0; i < 6; ++i) {
         sys_putc('A' + (char)i);
@@ -119,6 +138,10 @@ static void task_round_robin(void) {
 }
 
 static void task_sleeping(void) {
+    /*
+     * sleep 不是忙等，而是把任务标为 SLEEPING，让调度器执行其他任务；
+     * wake_time 到期后再由调度器恢复为 READY。
+     */
     user_puts("[U1] sleeping task started; spawning U3\n");
     sys_spawn(task_child);
     for (unsigned i = 0; i < 3; ++i) {
@@ -133,8 +156,8 @@ static void task_sleeping(void) {
 static void task_fault(void) {
     user_puts("[U2] illegal-instruction test\n");
     /*
-     * The monitor checks all three architectural trap values.  The label
-     * makes mepc an exact, testable address rather than merely a nonzero PC.
+     * 触发非法指令前记录标签地址，使除 mcause 外的两个现场量也可验证：
+     * mcause 应为 2，mepc 应精确等于该标签，mtval 应保存故障指令字。
      */
     expected_fault_pc = (uint64_t)(uintptr_t)&&illegal_instruction;
 illegal_instruction:
@@ -163,6 +186,13 @@ static void task_init(Task* task, task_entry_t entry, const char* name) {
     }
     task->context.mstatus = 0;
     task->context.mepc = 0;
+    /*
+     * 新任务首次恢复时应满足 mret 的前置状态：
+     *   MPP=00 -> 返回 U-mode；
+     *   MPIE=1 -> mret 后开启对应中断状态；
+     *   mepc=entry -> 从任务入口开始执行；
+     *   x2=栈顶 -> 任务拥有独立的 C 调用栈。
+     */
     task->context.x[2] = (uint64_t)(uintptr_t)(task->stack + USER_STACK_SIZE);
     task->context.mstatus = MSTATUS_MPIE & ~MSTATUS_MPP_MASK;
     task->context.mepc = (uint64_t)(uintptr_t)entry;
@@ -191,6 +221,10 @@ static int all_tasks_exited(void) {
 }
 
 static int choose_next(uint64_t now) {
+    /*
+     * round-robin 从 current_task 的下一个位置开始扫描，而不是每次都从 0
+     * 开始，避免编号小的任务长期占优。睡眠到期的任务在扫描前先唤醒。
+     */
     wake_tasks(now);
     for (unsigned offset = 1; offset <= task_count; ++offset) {
         unsigned candidate = (current_task + offset) % task_count;
@@ -205,6 +239,7 @@ static int choose_next(uint64_t now) {
 }
 
 static void arm_timer(void) {
+    /* 将下一次机器定时器中断设置为当前 mtime 后一个时间片。 */
     *mtimecmp = *mtime + TIMER_QUANTUM;
 }
 
@@ -225,6 +260,11 @@ static void schedule_from_trap(TrapContext* trap_ctx, int next) {
         arm_timer();
         return;
     }
+    /*
+     * 这是任务切换的核心：不是直接修改 CPU CSR，而是把目标任务上下文
+     * 覆盖到 trap_handler 的 a0 所指位置。C handler 返回后，汇编
+     * __traps_return(trap_ctx) 会把这份上下文恢复到寄存器和 CSR 中。
+     */
     current_task = (unsigned)next;
     copy_context(trap_ctx, &tasks[current_task].context);
     arm_timer();
@@ -236,6 +276,10 @@ static void handle_ecall(TrapContext* trap_ctx) {
     long arg0 = (long)trap_ctx->x[10];
     int should_schedule = 0;
 
+    /*
+     * ecall 是 4 字节指令。mepc 默认仍指向故障指令；加 4 后，任务恢复时
+     * 才会执行 ecall 的下一条指令，而不是无限重复系统调用。
+     */
     trap_ctx->mepc += 4;
     switch (nr) {
     case SYS_PUTC:
@@ -243,12 +287,14 @@ static void handle_ecall(TrapContext* trap_ctx) {
         trap_ctx->x[10] = 0;
         break;
     case SYS_SLEEP:
+        /* 记录绝对唤醒时刻，随后立即让出 CPU。 */
         task->wake_time = *mtime + (uint64_t)arg0;
         task->state = TASK_SLEEPING;
         should_schedule = 1;
         trap_ctx->x[10] = 0;
         break;
     case SYS_SPAWN:
+        /* a0 传入新任务入口地址；成功时把新任务编号作为返回值写回 a0。 */
         if (task_count < MAX_TASKS && arg0 != 0) {
             task_init(&tasks[task_count], (task_entry_t)(uintptr_t)arg0, "spawned");
             ++task_count;
@@ -275,6 +321,10 @@ static void handle_ecall(TrapContext* trap_ctx) {
         break;
     }
 
+    /*
+     * 无论是否切换任务，都先保存当前 trap 帧。若 should_schedule=1，
+     * schedule_from_trap() 可能紧接着用目标任务覆盖这份上下文。
+     */
     copy_context(&tasks[current_task].context, trap_ctx);
     if (should_schedule) {
         schedule_from_trap(trap_ctx, choose_next(*mtime));
@@ -285,12 +335,17 @@ void trap_handler(TrapContext* trap_ctx) {
     uint64_t cause = read_csr_mcause();
     uint64_t value = read_csr_mtval();
 
+    /*
+     * mcause 的最高位为 1 表示中断，否则表示异常。
+     * 这里只实现本实验需要的 U-mode ecall、M-mode 定时器中断和非法指令。
+     */
     if (cause == 8) {
         handle_ecall(trap_ctx);
         __traps_return(trap_ctx);
     }
 
     if (cause == (MCAUSE_INTERRUPT | 7)) {
+        /* 时间片用完：当前任务回到 READY，并由 choose_next 选择下一任务。 */
         copy_context(&tasks[current_task].context, trap_ctx);
         tasks[current_task].state = TASK_READY;
         schedule_from_trap(trap_ctx, choose_next(*mtime));
@@ -298,6 +353,10 @@ void trap_handler(TrapContext* trap_ctx) {
     }
 
     if (cause == 2) {
+        /*
+         * 同时核对 mcause、mepc、mtval 三个现场量。验证通过后把 mepc 后移
+         * 一条指令，演示“修复并跳过故障指令”的异常恢复方式。
+         */
         ++fault_checked;
         if (trap_ctx->mepc == expected_fault_pc && value == 0xffffffffull) {
             ++fault_passed;
@@ -344,6 +403,11 @@ int main(void) {
     current_task = 0;
     arm_timer();
 
+    /*
+     * 启动技巧：先构造一份普通 TrapContext，再调用 __traps_return 的同一套
+     * 恢复流程。这样第一次进入 U-mode 不需要额外写一段只使用一次的
+     * “启动汇编”，也天然复用了 mret 路径。
+     */
     copy_context(&boot_context, &tasks[0].context);
     __traps_return(&boot_context);
     return 0;

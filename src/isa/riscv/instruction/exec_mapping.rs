@@ -20,6 +20,11 @@ use crate::{
 };
 
 #[cfg(feature = "custom-instr")]
+/// Execute a custom-0 R-type instruction as independent packed 8-bit lanes.
+///
+/// The four public operations differ only in `lane_op`, so address decoding,
+/// register access, lane isolation and PC/handled-instruction accounting stay
+/// in one place. This avoids duplicating subtle RISC-V bookkeeping four times.
 fn exec_packed_u8(
     info: RVInstrInfo,
     cpu: &mut RVCPU,
@@ -31,12 +36,19 @@ fn exec_packed_u8(
         let rhs = cpu.reg_file.read(rs2, 0).0;
         let mut result = 0;
 
+        /*
+         * 每次只取 8 位，执行 lane_op 后再用 & 0xff 截断，最后左移到原位置。
+         * 截断是 SIMD 语义的关键：加法溢出不能进位到相邻字节，减法借位也不能
+         * 跨通道传播。RV64 下循环覆盖 8 个字节；C 测试只使用低 32 位，因此
+         * 展示结果为 4 个通道。
+         */
         for shift in (0..WordType::BITS).step_by(8) {
             let lhs_lane = (lhs >> shift) & 0xff;
             let rhs_lane = (rhs >> shift) & 0xff;
             result |= (lane_op(lhs_lane, rhs_lane) & 0xff) << shift;
         }
 
+        // RegFile::write 内部负责 x0 硬连线，rd=0 时不会破坏零寄存器。
         cpu.reg_file.write(rd, result);
         log::info!(
             "[Custom-Instr] Executed {}: rd={}, rs1={}, rs2={}",
@@ -47,6 +59,7 @@ fn exec_packed_u8(
         );
     }
 
+    // 自定义指令仍是普通顺序指令：正常更新 PC 和 Minstret。
     super::normal_exec(cpu, |_| Ok(()))
 }
 
@@ -346,6 +359,10 @@ pub(in crate::isa::riscv) fn get_exec_func(
         //---------------------------------------
         // RV_Custom
         //---------------------------------------
+        /*
+         * 译码阶段已经从 metadata 中区分了四条指令；执行阶段只传入不同的
+         * 单通道运算。wrapping_* 明确按 8 位结果回绕，而不是触发 Rust 溢出。
+         */
         #[cfg(feature = "custom-instr")]
         RiscvInstr::PADD8 => {
             |info, cpu| exec_packed_u8(info, cpu, "PADD8", |a, b| a.wrapping_add(b))
@@ -514,6 +531,7 @@ pub(in crate::isa::riscv) fn get_exec_func(
         RiscvInstr::VMAXU_VV => vec_integer_op_vv::<VectorOpMaxu>,
         RiscvInstr::VMIN_VV => vec_integer_op_vv::<VectorOpMin>,
         RiscvInstr::VMINU_VV => vec_integer_op_vv::<VectorOpMinu>,
+        // vd[0] = vs1[0] + sum(vs2[0..vl-1])；其他 vd 元素保持不变。
         RiscvInstr::VREDSUM_VS => vec_integer_reduce_sum, // Integer Reduction Instructions
 
         //  Single-Width Integer Multiply-Add Instructions

@@ -88,7 +88,11 @@ fn vector_ignore_instr(name: &str, encoding: &str) -> bool {
         _ => false,
     }; // floating-point instructions
     let is_float = (is_vector_arith(encoding) && is_float_func3) || re_float_ignore.is_match(name);
-    // Integer reductions other than vredsum.vs do not have execution paths yet.
+    /*
+     * 指令 metadata 中还有多种整数规约，但执行层目前只实现了 vredsum.vs。
+     * build.rs 在生成枚举/派发表时显式过滤其他规约，避免生成 todo!() 分支；
+     * 汇报时可以把这里作为“支持范围由构建期定义”的入口。
+     */
     let is_unsupported_reduction = name != "vredsum_vs" && re_integer_reduce.is_match(name);
 
     is_float || is_unsupported_reduction
